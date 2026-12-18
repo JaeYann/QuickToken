@@ -1,210 +1,108 @@
-# CampusDash 校园跑腿抢单市场
+# Quick Token — AI 应用计费与账单管理系统
 
-高级分层架构的并发与一致性工程样本：发单人悬赏（资金托管）→ N 人同时抢、恰好一个成功
-→ 限时未确认自动流转 → 送达确认后结算给跑腿与平台。业务链路短，但每个环节都踩在硬骨头上：
-抢单正确性可验证（超卖就是错）、资金正确性可验证（借贷不平就是错）。
+> 服务于 Quick Video 等 AI 应用的 Token 账单计费系统，涵盖 **API Key 校验与防刷限流、多模型差异化计费配置、Token 消耗异步记账与额度扣减、调用明细追踪、历史账单多维度检索与大规模导出** 等核心模块。
 
-![CampusDash 手机 App 七页两排总览：上排为任务广场、发布任务、我的钱包、信用中心，下排为我的任务、消息中心、登录页](docs/images/campus-app-overview.png)
+## 1. 核心业务链路总览
 
-## 项目结构
+为避免计费逻辑阻塞 AI 主业务接口，系统采用 **“入口快校验快拦截 + 核心计费异步解耦”** 的架构设计。全链路流转如下：
 
-```
-campus-dash/
-├── campus-dash-backend/       # 后端项目（Java/Python + Spring Boot + Maven）
-│   ├── dash-domain/           # 领域层：业务规则、领域模型
-│   ├── dash-application/      # 应用层：发布/抢单/确认/流转/结算/退款/仲裁/对账编排
-│   ├── dash-infrastructure/   # 基础设施层：数据库、缓存、MQ、ShardingSphere 规则、Sentinel
-│   ├── dash-presentation/     # 接口层：REST API
-│   ├── dash-worker/           # 后台任务：超时流转/自动结算/资金事件消费者、兜底扫描、对账 job
-│   ├── dash-bootstrap/        # 应用装配 + 54 个集成测试
-│   ├── dash-bench/            # 压测工具
-│   ├── dash-shared/           # ErrorCode / Money（long 存分）/ Result / 雪花 ID
-│   ├── docker/                # Docker Compose 编排
-│   └── docs/                  # 设计文档、分期决策、踩坑记录
-└── campus-dash-frontend/      # 前端项目（React + TypeScript + Vite）
-    ├── src/                   # 源代码
-    │   ├── components/        # 通用组件
-    │   └── pages/             # 页面
-    └── package.json           # npm 依赖
-```
+| 链路阶段 | 核心组件 / 技术 | 职责说明 | 核心设计考量 |
+| :--- | :--- | :--- | :--- |
+| **1. 入口防刷限流** | `Redis ZSET` + `Lua` | 按时间窗口统计请求频次并拦截恶意高频调用 | 消除固定窗口临界突发，保证校验与计数原子性 |
+| **2. 热点规则校验** | `Cache-Aside` + 延迟双删 | 校验 `API Key` 状态及对应模型计费规则 | 抗住高频读压力，兼顾规则变更时的缓存一致性 |
+| **3. 异步记账解耦** | `RocketMQ` | AI 调用完成后异步投递 Token 消耗消息 | 削峰填谷，不拖慢主链路接口响应 |
+| **4. 幂等扣减落库** | 唯一索引 + `INSERT IGNORE` + 乐观锁 | 消费消息写入流水并扣减账户可用额度 | 解决 MQ 重复消费与高并发余额覆盖写冲突 |
+| **5. 账单检索导出** | 联合/覆盖索引 + 延迟关联 + 流式导出 | 支持百万级明细多维筛选与十万级账单导出 | 避免深分页回表慢查询与全量导出 OOM |
 
-## 环境要求
+---
 
-- JDK 21+（推荐 JDK 21）
-- Maven 3.9+（[安装指南](https://maven.apache.org/install.html)）
-  - macOS: `brew install maven`
-  - Ubuntu/Debian: `sudo apt install maven`
-  - Windows: 下载 [binary](https://maven.apache.org/download.cgi) 并配置环境变量
-- Docker（MySQL 8 + Redis 7 + RocketMQ 5.3.1，由 docker-compose 管理）
-- Node 18+（仅前端需要）
+## 2. 核心技术难点、解决流程与选型思考
 
-## 快速开始
+### 2.1 高并发鉴权与防刷：如何平衡校验性能、一致性与限流精度？
 
-**推荐用AI（启动提示词如下）**：
-> 在编程助手中打开该工程目录，可以使用以下提示：帮我启动这个项目。先阅读 README 和现有配置，检查环境与端口。安装缺失依赖，启动前后端，检查健康接口并完成一次页面请求。缺少配置时说明需要配置哪些字段。最后告诉我访问地址和停止服务的方法。
+#### ① 面临的问题
+每次 AI 调用都需校验 `API Key` 状态与计费规则，直接查库会带来高频读写压力；同时需防止恶意脚本高频调用刷爆额度。
 
+#### ② 解决流程
+1. **前置原子限流**：请求进入后先执行 **Redis `ZSET` + `Lua` 脚本**（原子完成：清理窗口外过期记录 → 统计当前窗口请求数 → 未超限则写入当前时间戳并刷新过期时间）。
+2. **热点规则缓存**：采用 **Cache-Aside** 模式缓存 `API Key` 权限与计费规则（读命中直接返回，未命中回源 MySQL 后写入 Redis）。
+3. **更新一致性治理**：后台修改计费规则时，按 **“先删缓存 → 更新数据库 → 延迟二次删缓存”** 的顺序执行延迟双删，并配合缓存 TTL 兜底过期。
 
-### 1. 启动后端
+#### ③ 方案对比与我的思考
 
-启动前，在当前终端设置 `SPRING_DATASOURCE_PASSWORD`；后端、worker、测试与 MySQL Compose 使用同一环境变量，无明文默认口令。可通过 `read -rs SPRING_DATASOURCE_PASSWORD` 静默输入并执行 `export SPRING_DATASOURCE_PASSWORD`，或从仓库外受控环境文件加载。使用 JWT 模式时另需设置至少 32 字节的 `DASH_JWT_SECRET`。不要提交真实 `.env`，不要将展开凭证的 `docker compose config` 输出加入报告；检查配置使用 `docker compose config --quiet`。具体步骤见 [后端凭证配置](campus-dash-backend/docs/凭证配置与发布脱敏.md)。
+| 问题维度 | 备选方案 | 最终选型 | 选型理由与边界思考 |
+| :--- | :--- | :--- | :--- |
+| **限流算法** | 固定窗口计数器（`INCR` + `EXPIRE`） | **Redis `ZSET` + `Lua` 滑动窗口** | 固定窗口在时间边界存在“流量翻倍”漏洞；`ZSET` 以时间戳为 `score` 精度更高，`Lua` 避免了“先查后写”的并发超卖 |
+| **缓存一致性** | 引入 Canal 订阅 Binlog 异步删缓存 | **Cache-Aside + 延迟双删 + TTL 兜底** | 当前规模下引入中间件过重；延迟双删实现轻量，配合 TTL 即使二次删除偶发失败也可在可控时间内自愈 |
 
+---
 
-```bash
-cd campus-dash-backend
+### 2.2 异步记账与额度扣减：如何防止重复扣费与并发写冲突？
 
-# 起中间件并初始化（表、topic、消费组）
-cd docker && docker compose up -d && sleep 15 && ./init-mq.sh && cd ..
+#### ① 面临的问题
+RocketMQ 异步解耦后，网络抖动或消费重试不可避免会产生重复消息；同时同一账户并发调用时，容易出现余额覆盖写（丢失更新）。
 
-# 跑测试（当前累计 93 个测试；中间件没起时集成测试 skip 而不是 fail）
-mvn clean test
+#### ② 解决流程
+1. **拉取消息**：消费端从 RocketMQ 拉取计费消息。
+2. **幂等判重**：以请求唯一 ID 在流水表建立唯一索引，执行 `INSERT IGNORE`：
+   * 影响行数为 `0`：判定为重复消费，直接返回 ACK 跳过；
+   * 影响行数为 `1`：进入后续扣减步骤。
+3. **事务与并发控制**：开启 MySQL 本地事务，保障流水落库与额度扣减的原子性；扣减时通过 `version` 版本号乐观锁校验并发冲突：
+   * 更新成功：提交事务并确认 ACK；
+   * 版本号冲突：按策略退避重试，超出阈值则回滚事务交由 MQ 重试。
 
-# 启动应用（默认 8080，后门关闭，只认 Bearer token）
-mvn -pl dash-bootstrap spring-boot:run
+#### ③ 方案对比与我的思考
 
-# 启动 worker（超时流转 / 自动结算 / 资金事件消费 / 消息重发，另一个终端）
-mvn install -DskipTests
-java -jar dash-worker/target/dash-worker-1.0.0-SNAPSHOT.jar
-```
+| 问题维度 | 备选方案 | 最终选型 | 选型理由与边界思考 |
+| :--- | :--- | :--- | :--- |
+| **消费幂等** | 先 `SELECT` 判重再 `INSERT` | **唯一索引 + `INSERT IGNORE` 影响行数判定** | “先查后插”在并发投递时存在竞态窗口且多一次网络往返；下沉至唯一索引可从数据库层面彻底防重 |
+| **并发扣减** | `SELECT ... FOR UPDATE` 悲观锁 | **`version` 版本号乐观锁** | 计费请求分散在不同账户，单账户高并发冲突属少数；乐观锁无行锁等待开销、吞吐更高，冲突时受控重试即可 |
 
-### 2. 启动前端
+---
 
-```bash
-cd campus-dash-frontend
+### 2.3 百万级账单多条件检索与深分页：如何将 800ms 降至 60ms？
 
-# 安装依赖
-npm install
+#### ① 排查与解决流程
+1. **问题定位**：在百万级模拟账单下测试多条件筛选 + 深分页（`OFFSET 500000`），接口耗时达 **800ms**。通过 **`EXPLAIN`** 分析执行计划，发现 `LIMIT 500000, 20` 会导致 MySQL 先回表扫描前 50 万余条完整记录再丢弃，回表 I/O 成为主要瓶颈。
+2. **索引重构**：依据高频查询维度（如账户、模型、时间范围）遵循最左前缀原则设计联合索引。
+3. **SQL 改写**：采用 **覆盖索引 + 延迟关联**——内层子查询仅走联合索引树完成过滤与分页并只取主键 `id`（零回表），外层再用精确得到的 20 个 `id` 回表关联完整字段。
 
-# 启动开发服务器（5173，vite 代理 /api -> 8080）
-npm run dev
-```
+#### ② 方案对比与我的思考
 
-访问 http://localhost:5173，选择演示身份登录：
-- 发单人 1001
-- 跑腿 2001、2002
-- 仲裁员 9001
+| 备选方案 | 最终选型 | 选型理由与业务取舍 |
+| :--- | :--- | :--- |
+| 强制改为“上一页/下一页”游标分页 | **覆盖索引 + 延迟关联** | 账单后台存在跳转指定页码的真实需求，不能一刀切禁用跳页 |
+| 引入 Elasticsearch 承接检索 | **单 MySQL 索引与 SQL 调优** | 百万级数据量下延迟关联即可将耗时压至毫秒级，避免引入 ES 带来的双写同步复杂度 |
 
-### API 快速体验（不走前端）
+---
 
-```bash
-TOKEN=$(curl -s -X POST localhost:8080/api/auth/login \
-  -H 'Content-Type: application/json' -d '{"userId":1001}' \
-  | python3 -c "import sys,json;print(json.load(sys.stdin)['data']['token'])")
+### 2.4 10 万级账单全量导出 OOM：如何从堆快照定位并彻底解决？
 
-# 发布（资金同步托管）、抢单、全生命周期操作
-curl -s -X POST localhost:8080/api/errands -H "Authorization: Bearer $TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"title":"帮我带份饭","rewardCents":1500,"slotTotal":1}'
-# 详情响应含 availableActions：前端按钮完全由它驱动，不实现第二份状态机
-```
+#### ① 排查与解决流程
+1. **故障取证**：批量导出大跨度账单时服务触发 Full GC 并抛出 OOM，通过 **`jmap`** 导出故障时刻的堆转储文件（Heap Dump）。
+2. **根因分析**：使用 **MAT（Memory Analyzer Tool）** 分析支配树与大对象分布，定位到业务层一次性 `SELECT` 全量账单实体集合并在内存中组装导出对象，导致大对象直接进入老年代无法释放。
+3. **方案重构**：废弃全量查询，改为 **“按批次/游标分页查询 + 流式边读边写输出流”**，每批数据写入后立即释放引用，使对象在年轻代即可回收，不晋升老年代。
 
-### 压测与数据治理
+#### ② 方案对比与我的思考
 
-```bash
-# S1 尖峰：2000 并发抢 1 名额（应用层与数据库侧双验证）
-# S4 资金：500 任务并发结算 / 200 并发结算同一任务（SettleConcurrencyIT）
-cd campus-dash-backend && mvn test -Dtest=SettleConcurrencyIT
+| 备选方案 | 最终选型 | 选型理由与架构意义 |
+| :--- | :--- | :--- |
+| 调大 JVM `-Xmx` 堆内存参数 | **分批查询 + 流式边读边写** | 调大内存只能延后 OOM，多用户并发导出仍会线性膨胀；流式改造将内存复杂度从 $O(N)$ 降至 $O(\text{batchSize})$，彻底消除雪崩风险 |
 
-# 按轮次校验与清理（数据默认保留最近 10 轮，便于改动前后对比）
-RUN_ID=<runId> bash bench/scripts/verify_run.sql   # 抢单侧五条不变式
-bash bench/scripts/verify_fund.sql                  # 资金侧五条不变式
-bash bench/scripts/cleanup.sh --keep-last 10
-```
+---
 
-## 核心机制
+## 3. 核心优化结果汇总
 
-### 后端架构
+| 优化场景 | 测试条件 | 优化前表现 | 优化后表现 | 核心手段 |
+| :--- | :--- | :--- | :--- | :--- |
+| **深分页多维查询** | 百万级模拟账单，`OFFSET 500000` | 查询耗时 **800ms** | 查询耗时 **60ms** | `EXPLAIN` 定位 + 联合索引 + 覆盖索引与延迟关联 |
+| **大批量账单导出** | `512MB` 堆内存限制，导出 `10 万条` | 堆峰值 **480MB**，触发 OOM / 频繁 Full GC | 堆峰值 **130MB**，**未触发 Full GC** | `jmap` + MAT 定位 + 分批查询与流式导出 |
 
-- **DDD 洋葱四层（很简单且很有用）**：dash-domain（零框架依赖）→ dash-application → dash-infrastructure → dash-presentation
-- **ArchUnit 强制**：领域层不许碰框架、端口定义在领域层、模型不依赖端口
+---
 
-### 抢单五层防护
+## 4. 复盘与后续演进思考
 
-Sentinel 热点参数限流 → 资格前置（信用分 + 在途任务数）→ Redis Lua 原子判定（名额扣减+幂等）→ MySQL CAS → 双唯一索引兜底。
-
-**对照实验证明**：拆掉任一层都能压出超卖（名额 -499 / 158 人抢中同一名额）。
-
-### 分片策略
-
-- 任务链路表按 `campus_id` 分片
-- 账户/信用表按 `user_id` 分片
-- ShardingSphere 规则工厂与 class-based 取模算法已纳入测试
-
-### 超时流转 / 自动结算
-
-主通道（MQ 定时消息）追实时、兜底扫描追不丢，靠幂等三件套（version CAS + round 轮次 + msg_key 唯一索引）保证双通道重复执行无副作用。
-
-### 两种消息一致性机制
-
-按"是否需要延迟"分工：
-- **要延迟**（确认超时、自动结算）：本地消息表 + 定时消息
-- **不要延迟**（资金事件通知）：事务消息（半消息 + 回查）
-
-### 资金三道幂等闸门
-
-escrow 状态 CAS + errand 状态 CAS + wallet_ledger.biz_no 唯一索引。
-
-三层对账（L1 借贷平衡 / L2 快照一致 / L3 托管闭环）兜底。
-
-### availableActions
-
-状态机只存在于领域层，前端操作按钮由后端计算的动作集合驱动，前端零状态机。
-
-### long→string 序列化
-
-雪花 ID 超过 JS 安全整数（2^53），Jackson 全局转 string。
-
-### 前端特性
-
-- **React 18** + TypeScript + Vite 快速构建
-- **WebSocket** 实时推送
-- **7 个页面**：任务广场、发布任务、我的任务、钱包、信用分、消息、详情
-
-## 学习路径
-
-建议按以下顺序学习：
-
-1. **后端架构**：阅读 `campus-dash-backend/docs/架构设计与技术选型.md`
-2. **领域模型**：从 `campus-dash-backend/dash-domain` 开始，理解业务规则
-3. **并发控制**：重点看抢单链路（Redis Lua + DB CAS）
-4. **资金链路**：理解复式记账和对账机制
-5. **前端交互**：从 `campus-dash-frontend/src/pages/Square.tsx` 开始
-
-## 文档
-
-- [后端架构设计](campus-dash-backend/docs/架构设计与技术选型.md)
-- [设计演进记录](campus-dash-backend/docs/设计演进记录.md)（八期进度 + 18 条踩坑）
-- [压测方案](campus-dash-backend/docs/压测方案与容量评估.md)
-- 面试题库：92 题 + 指标深挖，详见在线文档
-
-## 技术栈
-
-### 后端
-- Java 21
-- Spring Boot 3.5.8
-- MySQL 8.0
-- Redis 7.4
-- RocketMQ 5.3.1
-- ShardingSphere 5.5.2（分库分表）
-- Sentinel 1.8.8（热点限流）
-
-### 前端
-- React 18
-- TypeScript
-- Vite 5
-- WebSocket API
-
-## 项目规模
-
-- **后端代码**：8 个 Maven 模块，93 个测试用例
-- **前端代码**：7 个页面，3 个通用组件
-- **教程**：12 篇 32 章完整教程，覆盖架构设计到压测调优
-- **面试题库**：92 题 + 8 道指标深挖
-
-## 已知边界
-
-- 单机默认稳定线到 400 并发：S2 60s 档位约 6455 QPS、P99 151ms；默认 800 并发有 146 个 IOException，调参后 800 并发 0 错误但 P99 472ms
-- 流转准时率 P99 仍为 `[待补充]`：需要自然到期时间轴重测
-- 压测环境无隔离（应用/中间件/发压端同机），数字仅作同机基线
-- 前端"模拟 N 人同时抢"用临时身份演示，临时身份无钱包账户，别用它走完生命周期
-- ES/Canal 已在 P4 摘除（校园场景不需要），一致性兜底是校验 job 而非 binlog 秒级纠正
-- 鉴权已支持 Session/JWT 双实现与 refresh token；测试配置保留 `X-User-Id` 后门仅供压测
+如果系统进一步面向更大规模的线上场景演进，我认为还可以完善以下方向：
+1. **限流热点 Key 防护**：当单个大客户瞬时 QPS 极高时，单 Redis 分片的 `ZSET` 可能成为热点，后续可引入“本地令牌桶预热 + Redis 分布式限流”的两级防护。
+2. **消费端死信与离线对账**：对乐观锁重试耗尽的极端扣减消息，补充死信队列告警与定时对账机制，兜底账实最终一致性。
+3. **冷热数据归档**：当账单表由百万级迈向千万/亿级时，按时间维度进行分表或冷热归档，控制单表索引体积。

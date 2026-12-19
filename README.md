@@ -1,205 +1,210 @@
-# Quick Token — 轻量级 Token 计费与账单管理系统
+# Quick Video（DOVideo-AI）— 长视频多模态理解助手
 
-一款服务于 [Quick Video](https://github.com/JaeYann/QuickVideo) 等 AI 应用的 Token 账单计费与管控系统。涵盖 **API Key 校验与防刷限流、多模型差异化计费规则配置、RocketMQ 异步记账与额度扣减、百万级账单多条件深分页查询以及防 OOM 流式导出** 等核心模块。
+一款面向长视频内容理解与分析的 **Video Agent** 平台。上传长视频并提出分析目标后，系统异步提取语音与画面文字并按时间轴融合，通过受控的 **Planner → Executor → Critic** 闭环生成带时间戳证据的结构化结论（支持通用、学习、审查、创作四种模式），并支持围绕同一视频继续追问与溯源核对。
 
-> [!NOTE]
-> **为什么这个仓库代码量刻意控制得很小？**  
-> 计费系统的含金量不在堆砌几万行 CRUD，而在**并发一致性、索引设计、缓存边界和内存安全**。我将核心业务压缩在不到 450 行 Java 代码里，去掉所有无意义的封装层，方便面试官或审阅者在 5 分钟内通读全部关键实现，并把工程取舍、踩坑和边界完整沉淀在这份 README 中。
+> 配套计费底座：[Quick Token — 计费与账单管理系统](https://github.com/JaeYann/QuickToken)（可将模型调用的 Token 计费、额度扣减与限流解耦为独立服务）。
 
 ---
 
 ## 核心技术栈
 
-- **应用框架**：Java 21、Spring Boot 3.5.9、MyBatis-Plus 3.5.9
-- **存储与缓存**：MySQL 8（联合覆盖索引 / 唯一索引 / 事务）、Redis（`Cache-Aside` / `ZSET + Lua`）
-- **消息中间件**：RocketMQ 5.x（`rocketmq-spring-boot-starter 2.3.0`）
-- **排查与分析**：`EXPLAIN`、`jmap`、MAT（Memory Analyzer Tool）
+| 层次 | 技术与版本 | 用途 |
+| :--- | :--- | :--- |
+| 前端工作台 | Vue 3、Vite、SSE、Marked | 分片上传、任务管理、实时阶段推送、安全 Markdown 渲染 |
+| 后端 API | Java 21、Spring Boot 3.5.9、Undertow、MyBatis-Plus 3.5.9、Flyway | 鉴权、媒体管理、任务调度与数据库迁移 |
+| 异步与协调 | RocketMQ 5.3.4（starter 2.3.0）、Redis 7.4、Redisson 3.52.0 | 异步削峰、分布式锁、限流、Checkpoint 缓存与消费幂等 |
+| 存储与检索 | MySQL 8、MinIO 8.6.0、Qdrant | 业务与 Checkpoint 持久化、视频/证据帧对象存储、向量召回 |
+| 媒体与 AI | FFmpeg / FFprobe、Tesseract（`chi_sim` + `eng`）、LangChain4j 1.16.3 | 音轨切片、场景抽帧、OCR、Agent 推理与 Embedding |
+| 工程治理 | Spotless（Google Java Format）、Prettier、ArchUnit 1.5.1 | 代码格式、4 条分层架构规则与回归测试 |
 
 ---
 
-## 整体架构与主流程
+## 系统主流程
 
 ```mermaid
-flowchart LR
-    App["AI 应用 / 调用方 (如 Quick Video)"] -->|"1. X-Api-Key + model"| API["TokenController"]
-    API -->|"2. Cache-Aside 查账户与规则"| Cache["RuleCacheService"]
-    Cache <-->|"读取 / 延迟双删 + TTL 兜底"| Redis["Redis"]
-    API -->|"3. ZSET + Lua 滑动窗口限流"| RL["RateLimitService"]
-    RL <--> Redis
+sequenceDiagram
+    autonumber
+    actor User as 用户
+    participant Web as Vue 3 工作台
+    participant API as Spring Boot API
+    participant MinIO as MinIO
+    participant MQ as RocketMQ
+    participant Worker as VideoAnalysisConsumer
+    participant Ctx as VideoContextService
+    participant Ret as VideoEvidenceRetrievalService
+    participant Agent as AgentLoopService
+    participant Store as MySQL + Redis + Qdrant
 
-    App -->|"4. 推理完成发送消耗事件"| MQ["RocketMQ (quick-token-usage)"]
-    MQ --> Consumer["BillingConsumer"]
-    Consumer --> Billing["BillingService (@Transactional)"]
-    Billing -->|"5a. INSERT IGNORE (uk_event_id)"| BillTable[("MySQL token_bill")]
-    Billing -->|"5b. 乐观锁扣减余额"| AccTable[("MySQL token_account")]
+    User->>Web: 选择长视频（5MB 分片）
+    Web->>API: 分片上传（Redisson 读锁并发 + SHA-256 校验）
+    API->>MinIO: 写入分片，合并时加写锁并校验总指纹
+    User->>API: 提交分析目标与模式（可选自动路由）
+    API->>Store: Lua 原子双计数器限流 + 创建任务记录
+    API->>MQ: 投递 AnalysisTaskMsg
+    API-->>Web: 立即返回（202 Accepted）
 
-    Admin["管理后台"] -->|"6. 多条件深分页 (覆盖索引 + 延迟关联)"| Query["BillQueryExportService"]
-    Admin -->|"7. 流式 CSV 导出 (主键游标分批)"| Query
-    Query --> BillTable
-```
+    MQ->>Worker: 异步消费（maxReconsumeTimes=2）
+    Worker->>Store: 检查幂等锁、内容哈希复用与 Checkpoint
+    par 语音分支（asrExecutor）
+        Worker->>Ctx: 音频 60s 分段 + ASR
+    and 视觉分支（ocrExecutor）
+        Worker->>Ctx: FFmpeg scene>0.35 抽帧 + 30s 保底 + dHash 去重 + OCR
+    end
+    Ctx->>Store: 按 60s 时间窗合并 VideoSegment 并记录 Coverage
 
----
-
-## 项目结构（每个文件只干一件事）
-
-```text
-QuickToken/
-├── pom.xml
-├── benchmark/
-│   └── explain-compare.sql             # 百万级账单深分页 EXPLAIN 前后对比脚本
-└── src/
-    ├── main/resources/
-    │   ├── application.yml             # 数据源、Redis、RocketMQ、限流与导出批次参数
-    │   └── schema.sql                  # 建表 DDL、幂等唯一索引、联合覆盖索引与示例规则
-    ├── main/java/com/jaeyann/quicktoken/
-    │   ├── QuickTokenApplication.java  # 启动入口
-    │   ├── model/Models.java           # 实体类、MQ 消息体与查询条件
-    │   ├── mapper/Mappers.java         # 关键 SQL：INSERT IGNORE / 乐观锁 / 延迟关联 / 游标分批
-    │   ├── service/
-    │   │   ├── BillingService.java     # 异步记账幂等、事务原子性、乐观锁并发扣减
-    │   │   ├── RuleCacheService.java   # Cache-Aside 读 + 更新延迟双删
-    │   │   ├── RateLimitService.java   # Redis ZSET + Lua 原子性滑动窗口限流
-    │   │   └── BillQueryExportService.java # 覆盖索引深分页 + 主键游标流式 CSV 导出
-    │   ├── mq/BillingConsumer.java     # RocketMQ 消费者（maxReconsumeTimes = 3）
-    │   └── web/TokenController.java    # REST API（校验、规则更新、查询、流式导出）
-    └── test/java/com/jaeyann/quicktoken/service/
-        └── QuickTokenCoreTest.java     # 幂等去重、乐观锁重试、游标流式导出单元测试
+    Worker->>Ret: 5 分钟分块摘要/关键词/Embedding + Qdrant 索引
+    Ret-->>Agent: Embedding + BM25（文本/OCR）→ RRF 融合 → Rerank 精排
+    loop 最多 2 轮且 Critic 未通过
+        Agent->>Agent: Planner → Executor（草稿落盘）→ Critic（原始片段反查引用）
+        Agent->>Ret: 缺失证据时定向补检
+    end
+    User->>API: 多轮追问（静态前缀前置 + Prefix Cache）
+    API->>Agent: MCP 工具协同（search_video_evidence / get_video_segment / verify_evidence_quote）
+    Agent->>Store: 持久化最终结果与 Checkpoint
+    Worker-->>Web: SSE 推送阶段变化与结果
 ```
 
 ---
 
 ## 核心设计与我的思考
 
-下面四个模块对应简历中的四条核心亮点。我尽量不重复八股文定义，而是写清楚：**当时面临什么问题、对比过哪些方案、为什么最终这么写、代码里有哪些容易忽略的坑，以及这套方案在什么规模下会失效。**
+相比罗列功能，这一节记录源码里几个关键的工程取舍——**为什么这么做、挡住了哪些并发或失败场景、以及还有哪些边界没有彻底解决**。
 
-### 1. RocketMQ 异步记账：幂等、事务原子性与并发扣减
+### 1. 受控 `Planner → Executor → Critic` 闭环与细粒度 Checkpoint
 
-对应代码：[BillingService.java](BillingService.java)、[BillingConsumer.java](BillingConsumer.java)、[Mappers.java](Mappers.java)
+对应实现：`AgentLoopService.java`、`AgentCheckpointService.java`、`ModeRouter.java`
 
-- **为什么要异步记账，而不是同步扣费？**
-  AI 推理接口本身耗时较长且波动大。如果把流水落库和账户扣款强绑定在业务主链路里，一旦数据库出现短时抖动或同一账户行锁排队，就会直接放大调用延迟甚至拖垮上游应用。通过 RocketMQ 把记账解耦到消费端，既让主链路更轻，也能在流量突发时削峰。
-- **核心时序：如何保证“不重复扣、不漏扣”？**
-  RocketMQ 提供的是 *At-Least-Once*（至少一次）投递语义，网络抖动、消费者重启、Rebalance 都可能造成重复消费。在 `BillingService.consumeEvent` 中，我把两步包在同一个 `@Transactional` 本地事务里：
-  1. **先写流水判定幂等**：利用 `token_bill.uk_event_id` 唯一索引执行 `INSERT IGNORE`。返回影响行数 `0`，说明该事件已经被处理过，直接幂等返回 `false` 并向 MQ 正常 ACK；返回 `1`，说明是首次消费，继续扣款。
-  2. **再执行余额扣减**：在同一事务里通过 `deductWithOptimisticLock`（带 `version = #{version}` 且 `balance >= #{cost}`）更新账户余额。如果账户余额不足、被禁用或并发冲突耗尽重试次数，**抛出异常触发整个事务回滚**——刚才插入的流水也会一并回滚，这样 MQ 下次重投时仍能正常重新进入处理逻辑，不会出现“流水写了但钱没扣”的死账。
-- **两个很容易被忽略的工程细节：**
-  - **`INSERT IGNORE` 的隐患**：它不仅会吞掉幂等键冲突，还可能把某些非预期约束或类型警告静默降级。因此业务字段必须在进入前完成校验，且明确 `uk_event_id` 仅承载事件幂等语义。
-  - **并发扣减方案取舍对比：**
+- **为什么必须给 Agent 加“硬预算”？**
+  无边界的 Agent 循环在长视频场景下很容易因为模型反复挑刺而烧干 Token 和时间。因此 `AgentLoopService` 同时约束了四个维度的终止预算：`max-rounds=2`、`max-duration-ms=120000`、`max-estimated-tokens=50000`、`max-estimated-cost`（可选），并在每步前后检查剩余 deadline。
+- **为什么把 Checkpoint 细拆到 Planner / Executor 草稿 / Critic 状态？**
+  - **Executor 草稿先落盘再调 Critic**：如果 MQ 在 Critic 阶段超时重试，重启后可直接命中 `criticCheckpointResumes`，从校验继续，避免重新生成整份结构化产物。
+  - **防脏复用（`coverage.version()`）**：如果视频之前是降级上下文（例如 OCR 分支失败），重新补跑出完整上下文后，`coverage.version()` 会变化，旧版 Critic 状态会被主动丢弃，防止把残缺证据的结论当成终态复用。
+  - **终态有效性兜底**：命中终态 Checkpoint 时仍会检查 Plan 结构、模式必填 Section 与证据边界，不合规时自动修复而非直接返回坏结果。
+- **为什么 Critic 校验要回到 `source`（原始片段）？**
+  检索阶段返回的 `relevantContext` 经过了裁剪，可能截断限定从句，导致 Critic 误判引用或漏检幻觉。所以在 `enforceEvidenceBounds` 里会拿回未裁剪的原始 `VideoSegment` 校验引用文本与时间戳，并拦截“Critic 声称 `passed=true` 但其实填了 `missingRequirements` / `unsupportedClaims`”的自相矛盾输出。
+- **取舍**：两轮上限保证成本可控，但也意味着极复杂的长视频问题在第二轮仍未通过时，只能带着 warning 返回结果（标记 `ANALYSIS_COMPLETED_WITH_WARNINGS`）交由用户核对。
 
-| 方案 | 优点 | 代价 / 适用边界 | 本项目选择 |
-| :--- | :--- | :--- | :--- |
-| **乐观锁（`version`）+ 余额条件** | 无长事务行锁阻塞，逻辑透明，适合中低并发 | 同一热点账户瞬时并发高时，大量请求返回 0 行导致重试放大 DB 压力 | 当前采用（最多重试 3 次，耗尽交由 MQ 重试） |
-| **纯条件更新（`balance >= cost`）** | 不依赖版本号字段，直接减少无谓的冲突重试 | 无法单独识别“余额已被其他业务修改”的版本语义，并发下仍争用同一行锁 | SQL 中已同时保留 `balance >= #{cost}` 防超扣兜底 |
-| **Redis 预扣减 + 异步批量落库** | 抗极高并发热点账户吞吐最强 | 引入 Redis 与 MySQL 双写一致性、对账与故障恢复复杂度 | 留作高并发热点账户场景的演进方向 |
+### 2. 并行多模态 `VideoContext`、资源预算与并发清理
 
-### 2. 百万级账单多条件筛选与深分页优化（`800ms → 60ms`）
+对应实现：`VideoContextService.java`、`ThreadPoolConfig.java`、`MediaProcessRunner.java`、`MediaWorkspaceBudget.java`
 
-对应代码：[schema.sql](schema.sql)、[Mappers.java](Mappers.java)、[BillQueryExportService.java](BillQueryExportService.java)、[explain-compare.sql](explain-compare.sql)
+- **为什么抽帧要“场景变化 + 30s 保底 + dHash 去重 + 动态帧预算”？**
+  - 只按固定间隔抽帧会漏掉快速切换的 PPT/代码板书；只靠场景变化（`gt(scene,0.35)`）又会在讲师长时间停留在同一页静态板书时什么都不抽，所以加了 `30s` 保底采样。
+  - 高剪辑视频不能无限抽帧挤爆磁盘和 OCR 时间，因此通过 `MediaWorkspaceBudget` 按**视频时长 + 临时目录可用空间**动态分配 `frameLimit`，并把最小抽帧间隔均匀摊开到整条视频。
+  - 在 FFmpeg 命令中使用 `-fps_mode vfr` 而不是已弃用的 `-vsync`（后者在 FFmpeg 8+ 中已移除会导致直接报错）。
+  - OCR 前计算 `9×8` 灰度差分哈希（`differenceHash`），与上一张**成功识别出非空文本**的画面汉明距离 `≤ 5` 时跳过，减少重复识别开销。
+- **并发与取消时最容易踩的两个坑：**
+  1. **队列中被取消的 `Future` 不会执行 `callable` 的 `finally`**：直接用 `CountDownLatch.await()` 会死等。因此封装了 `BranchTask`（继承 `FutureTask`），用 `AtomicBoolean claimed` 保证 `run()` 与 `cancel()` 恰好有一次触发 `finished.countDown()`。
+  2. **超时取消时子线程可能还在读临时文件**：如果主线程立刻删除 `workDir` 会引发 IO 冲突。当前策略是取消后先等待最多 10 秒；若分支仍未退出，则启动虚拟线程异步等待 `branchesFinished.await()`，完成后再清理临时目录、已上传的证据帧并归还 `MediaWorkspaceBudget` 租约。
+- **隔离线程池与单实例容量控制：**
+  `ThreadPoolConfig` 为导入、AI 任务、ASR、OCR、模型调用划分了 5 个独立的有界线程池（`allowCoreThreadTimeOut=true` + `AbortPolicy` + `RunContext.wrap(TraceScope.wrap(task))` 传递链路与运行上下文）。原生媒体工具统一收口到 `MediaProcessRunner`，默认最多并发 2 个进程、单进程线程预算为 1，宁可排队（超 30 秒返回 503 繁忙）也不让并发把单机打死。
+- **单路失败容错与增量复用：**
+  语音与画面通过 `Coverage` 分别标记 `COMPLETE / PARTIAL / RETRYABLE / NO_STREAM / REJECTED`。只有单路失败时仍带着另一半信息继续分析；下次重试时若 `asr` 或 `ocr` 分支已完整，直接复用既有结果，只补跑缺失分支。
 
-- **问题根因：**
-  账单流水表造数至百万级后，带多条件筛选（`user_id`、`model`、时间范围）且偏移量达到 `50 万` 的分页查询耗时上升至约 `800ms`。通过 `EXPLAIN` 定位，瓶颈在于两处：
-  1. 索引列顺序与 `WHERE + ORDER BY` 不匹配，引发多余扫描与 `Using filesort`；
-  2. 直接 `SELECT * ... LIMIT 500000, 20` 会导致前 `50 万` 行也产生不必要的随机回表，随后立刻丢弃。
-- **优化手段（两步走）：**
-  1. 建立联合覆盖索引 `idx_bill_query (user_id, model, created_at, id)`，匹配高频等值条件（`user_id`、`model`）+ 范围/排序条件（`created_at`），并把主键 `id` 纳入索引尾端；
-  2. **覆盖索引 + 延迟关联**：
-     - 第 1 步（`pageIdsCovered`）：子查询只取 `id`，完全在二级索引树内完成跳过前 `50 万` 行的动作，不回表；
-     - 第 2 步（`selectByIds`）：拿到当页 20 个主键后再按 `id IN (...)` 关联回表读取完整记录，把随机回表次数从 `500,020` 次压缩到 `20` 次。
-  - 在偏移量 `50 万` 的测试场景下，查询耗时由 **`800ms` 降至 `60ms`**。
-- **关键取舍：为什么分页不直接全换成游标分页？**
-  坦诚地说，当偏移量涨到数百万甚至千万级时，即使只扫二级索引树也会随偏移量线性变慢，**纯性能最优解其实是游标分页（Seek / Keyset Pagination，例如 `WHERE (created_at, id) < (?, ?)`）**。但管理后台存在“人工按页码跳页核账”的交互需求，游标分页无法直接跳到第 N 页。因此我在项目里做了**按场景分层**：
+### 3. 多模态混合检索：`Embedding + BM25` 双路召回、`RRF` 融合与 `Rerank` 精排
 
-| 场景 | 是否需要跳页 | 采用方案 | 原因 |
-| :--- | :---: | :--- | :--- |
-| 管理后台账单列表 | 是 | 联合覆盖索引 + 延迟关联 | 兼顾跳页交互与十万/百万级偏移查询性能 |
-| 全量账单导出 / 批处理对账 | 否 | 主键游标分批（`WHERE id > lastId LIMIT batchSize`） | 恒定走主键范围扫描，偏移越大也不退化 |
+对应实现：`HybridRetrievalRanker.java`、`EvidenceReranker.java`、`VideoEvidenceRetrievalService.java`、`VideoChunkingService.java`、`QdrantVectorStore.java`
 
-### 3. 高频校验与计费规则查询：`Cache-Aside + 延迟双删` & `Redis ZSET + Lua` 限流
+- **为什么要多路召回 + RRF + Rerank，而不是只靠单一向量检索？**
+  - **Embedding 语义召回**（优先 Qdrant，不可用时回退内存余弦）：解决同义改写和口语提问，但对代码变量名、函数名、报错码容易失准。
+  - **Okapi BM25 词法召回**（`k1=1.5`、`b=0.75`，中英文混合分词：英文/数字保留标识符，中文 2-gram）：分别针对**综合文本**（摘要/关键词/ASR/OCR）和**视觉 OCR**（PPT/板书）建排名，且**严格过滤零分文档**避免无关切片污染融合结果。
+  - **RRF（倒数排名融合，`k=60`）**：`score(d) = Σ 1 / (60 + rank)`，每路去重后按名次融合，避免向量相似度与 BM25 分数量纲不一致导致需要人工调权。
+  - **Rerank 精排（`EvidenceReranker`）**：对 RRF 融合后的候选（Top 6）做二次精排取 Top 3。支持配置 `ai.rerank.enabled=true` 调用远程兼容 `/v1/rerank`（如 `BAAI/bge-reranker-v2-m3`）；未启用或远程异常时自动降级到本地跨通道精排（结合粗排分、查询词覆盖率与连续短语命中加分）。
+- **两级检索与降级容错：**
+  先按 5 分钟窗口生成 `VideoChunk`，再定位原始 60s `VideoSegment`（展示时标记 `ASR` / `OCR` / `ASR+OCR`）。Qdrant、Embedding、意图规划或远程 Rerank 任一环故障时，均自动降级，不拖垮主分析链路。
+- **性能治理中的一个真实改进：**
+  `VideoChunkingService` 最初对每个 5 分钟窗口重新遍历全部片段，空白时间跨度也会空转。改为排序后单游标扫描后，分区扫描复杂度从 `O(窗口数 × 片段数)` 降为 `O(片段数)`（整体排序 `O(n log n)`）。
 
-对应代码：[RuleCacheService.java](RuleCacheService.java)、[RateLimitService.java](RateLimitService.java)
+### 4. 静态上下文前置策略（Prefix Cache 优化）与 MCP 工具协同调度
 
-#### （1）Cache-Aside + 延迟双删：划清一致性边界
-- 每次 API 调用前都要校验 API Key 状态并查询模型单价，全量直打 MySQL 浪费连接池且延迟高，因此引入 Cache-Aside 缓存热点规则与账户信息。
-- 更新计费规则时执行**延迟双删**：先删缓存 → 更新 DB → 后台调度器延迟 `500ms` 再删一次，用来缩短并发读写交错时“读请求把旧值回填进缓存”的不一致窗口。
-- **必须认清的边界**：延迟双删**只能缓解、不能保证强一致**（比如慢查询耗时超过 `500ms`，或者进程恰好在延迟任务触发前重启导致第二次删除丢失）。所以我的处理原则是：
-  1. 所有缓存统一设置 **TTL（默认 10 分钟）** 作为最终一致性兜底；
-  2. **按数据敏感度分级**：计费规则与元数据可容忍短暂最终一致，走缓存读取；**真正的余额扣减与账单落库必须回源 MySQL 事务**，绝不信任缓存余额直接放行扣款。
+对应实现：`PrefixCachePromptBuilder.java`、`McpToolRegistry.java`、`VideoMcpToolServer.java`、`AiService.java`、`DeepSeekUtils.java`
 
-#### （2）为什么限流选 `Redis ZSET + Lua` 滑动窗口？
+- **静态上下文前置（`PrefixCachePromptBuilder`）：**
+  多轮追问时，把跨轮保持不变的静态内容（`System 规则` + `原始分析目标` + `视频基础分析摘要`）严格前置并规范化换行，保证字节级稳定；把每轮都会变的动态内容（`历史对话` + `本轮工具检索证据` + `当前追问`）放在后缀，防止动态 RAG 召回片段插在前面击穿模型侧 Prefix Cache。每次构建计算前缀 `SHA-256` 指纹并上报 `prefixCacheLocalReuseHits` / `prefixCacheLocalReuseMisses`（注：此指标统计客户端前缀字节级复用情况，实际缓存计费命中以模型服务商返回的 cached tokens 为准）。
+- **MCP 工具协同调度（`McpToolRegistry` + `VideoMcpToolServer`）：**
+  将现有视频分析能力以标准 MCP `tools/list` / `tools/call` 协议封装为三个受控工具并自动导出为 LangChain4j `ToolSpecification`：
+  1. `search_video_evidence`：调用多模态混合检索（Embedding + BM25 + RRF + Rerank）；
+  2. `get_video_segment`：按毫秒区间读取原始 ASR、OCR 与证据帧路径；
+  3. `verify_evidence_quote`：调用 `EvidenceVerificationService` 核验引文与时间戳是否真实存在于原始视频上下文。
+  注册表负责工具白名单与 JSON Schema 必填参数校验，防止模型幻觉调用未授权工具；`DeepSeekUtils.chatWithTools` 通过工具名路由至 `McpToolRegistry`，受总轮次和调用次数上限约束。
 
-| 限流算法 | 特点 | 局限 / 适用场景 |
-| :--- | :--- | :--- |
-| **固定窗口计数器** | 实现最简单、省内存 | 窗口交界处容易放过 2 倍突发流量 |
-| **滑动窗口（本项目 `ZSET + Lua`）** | 精确统计最近 `windowMs` 内的真实请求数，平滑拦截临界突发 | 高 QPS + 长窗口下 ZSET 元素占用内存较高，需配合裁剪与 TTL |
-| **令牌桶 / 漏桶** | 支持一定突发或恒定速率整形 | 若需严格统计单 Key 近 1 分钟请求上限，滑动窗口语义更直观 |
+### 5. 分片上传读写锁、双层限流与 RocketMQ 幂等消费
 
-- **代码里的三个关键防坑细节：**
-  1. **原子性**：把 `ZREMRANGEBYSCORE`（清理窗口外过期记录）→ `ZCARD`（统计当前请求数）→ `ZADD`（记录本次放行）→ `PEXPIRE`（续期防冷 Key 常驻内存）四步收进同一段 Lua 脚本，消除高并发竞态条件。
-  2. **防止同毫秒请求被覆盖**：ZSET 的 member 唯一性要求不能只存时间戳 `now`；否则同一毫秒进来 10 个并发请求只会占 1 个位置，导致限流失效。代码中拼接了 **`now + ":" + UUID`** 保证唯一。
-  3. **Redis 故障时的降级思考**：限流器不可用时，需要在 **Fail-Open**（放行保障核心调用可用，可叠加本地限流）和 **Fail-Closed**（拒绝请求防恶意刷爆外部模型费用）之间结合业务风险做显式开关，而不是让异常裸抛。
+对应实现：`ChunkUploadService.java`、`AnalysisDispatchService.java`、`VideoAnalysisConsumer.java`
 
-### 4. 全量账单导出 OOM 排查与流式改造（`480MB → 130MB`，未触发 Full GC）
-
-对应代码：[BillQueryExportService.java](BillQueryExportService.java)、[TokenController.java](TokenController.java)
-
-- **排查链路（而不是靠猜）：**
-  1. 在 `-Xmx512m` 堆内存限制下模拟导出 `10 万` 条账单，复现内存快速逼近上限、GC 频繁乃至 OOM；
-  2. 使用 `jmap` 抓取堆转储文件（Heap Dump）；
-  3. 用 **MAT（Memory Analyzer Tool）** 查看 **Dominator Tree** 与引用链，确认根因是一次性将全量查询结果加载进 JVM 堆内存并累积导出缓冲对象。
-- **改造方案（双管齐下）：**
-  1. **查询侧**：弃用一次性全量查表，也弃用越往后越慢的 `LIMIT offset, size`，改用**主键游标分批扫描**（`WHERE id > #{lastId} ORDER BY id ASC LIMIT #{limit}`），默认每批 `2000` 条，堆内任意时刻只驻留单批数据；
-  2. **写入侧**：结合 Spring `StreamingResponseBody` 与 `BufferedWriter`，每读完一批立即写入 HTTP 响应流并 `flush()`，让旧批次对象尽快在 Young GC 阶段回收。
-- **效果**：在 `512MB` 堆内存限制下导出 `10 万` 条账单，堆内存峰值由 **`480MB` 降至 `130MB`**，且优化后**未触发 Full GC**。
-- **如果数据量再涨 10 倍怎么办？**
-  同步 HTTP 流式导出仍会长时间占用网络连接和 Web 工作线程；当单次导出达到百万行级以上，更合理的架构是改为**异步导出任务**：接口受理返回任务 ID → 后台分批流式生成文件并上传对象存储（如 MinIO）→ 用户通过带签名的临时链接下载。
+- **分片上传为什么用 Redisson 读写锁？**
+  前端按 5MB 分片（上限 410 片 / 2GB）。并发上传多个分片之间互不冲突，因此 `uploadChunk` 拿**读锁**并发执行；`complete` 合并文件时拿**写锁**与上传互斥，并校验每个分片的 `SHA-256` 以及最终合并文件的总大小与指纹。此外在锁前后二次检查 `completedUpload`，防止合并完成后因响应丢失而重传的“晚到分片”重新创建临时对象。
+- **Redis Lua 双计数器原子限流（Hash Tag）：**
+  提交分析与追问共用同一套配额（单用户 `5 次/分`、全局 `30 次/分`）。Key 使用 `limit:{ai}:user:{userId}` 和 `limit:{ai}:global`，通过共同的 Hash Tag `{ai}` 保证集群模式下落在同一分片；Lua 脚本**先同时检查两个计数器，再一起递增**，避免用户已超限却误扣全局配额（或反之）。限流器本身异常时返回 503（Fail-Closed），守住外部模型费用护栏。
+- **RocketMQ 消费幂等与重试上限对齐：**
+  - 任务键统一包含 `媒体 ID + 目标摘要 + 分析模式`，避免同一视频的不同分析模式互相串键。
+  - 若不同用户/记录上传了相同内容哈希的视频，通过 `contentLock` 协调共享锁复用已完成结果，避免重复转写和推理。
+  - `@RocketMQMessageListener(maxReconsumeTimes = 2)` 与应用侧 `MAX_DELIVERY_ATTEMPTS = 3` 显式对齐（2 次重投 = 最多 3 次投递），防止异常发生在 Redis 计数前导致退回 RocketMQ 默认 16 次重投空转。
 
 ---
 
-## 对外 API 一览
+## 已有实测与验证记录
 
-| 方法 | 路径 | 说明 |
-| :--- | :--- | :--- |
-| `GET` | `/api/v1/auth/check?model=...` | 携带 `X-Api-Key` 请求头，执行账户校验、`ZSET + Lua` 限流及计费规则就绪检查 |
-| `PUT` | `/api/v1/pricing` | 更新多模型差异化计费规则（触发 `Cache-Aside` 延迟双删） |
-| `GET` | `/api/v1/bills` | 多条件筛选 + 覆盖索引与延迟关联深分页查询（`userId`/`model`/`startTime`/`endTime`/`page`/`size`） |
-| `GET` | `/api/v1/bills/export` | 主键游标分批 + 流式 CSV 导出（`StreamingResponseBody`） |
+以下结果直接来自仓库 `docs/performance-review-2026-11-22.md` 中的真实记录：
+
+| 验证项 | 结果与说明 |
+| :--- | :--- |
+| 分块局部微基准（合成 60 小时时间轴） | 3,600 个乱序 1 分钟片段、720 个窗口，预热 4 轮、交替执行 9 轮取中位：`24.419ms → 11.916ms`（减少约 `51.2%`，不含模型/网络/DB 耗时） |
+| 并发分块共享锁回归 | 双线程并发请求同媒体分块，验证摘要构建、持久化与索引各只执行 1 次 |
+| 前端列表渲染隔离（`MediaCard.vue`） | 挂载 1,000 张卡片，10 次无关父组件更新后总渲染次数保持 1,000 |
+| 自动化测试与架构检查 | 本地 129 项通过：后端 48（含 4 条 ArchUnit 架构规则）、网页 27、扩展 54 |
+| 单机资源预算 | 默认单实例 `ANALYSIS_WORKER_CONCURRENCY=2`、`MEDIA_MAX_PROCESSES=2`、`MEDIA_PROCESS_THREADS=1` |
 
 ---
 
-## 关键指标与测试口径
+## 目录结构
 
-| 优化场景 | 优化前 | 优化后 | 测试条件与说明 |
-| :--- | :---: | :---: | :--- |
-| 百万级账单多条件深分页（偏移量 `50 万`） | `~800ms` | `~60ms` | 联合覆盖索引 `idx_bill_query` + 延迟关联，对比 SQL 见 [explain-compare.sql](explain-compare.sql) |
-| `10 万` 条账单全量导出堆内存峰值 | `~480MB` | `~130MB` | `-Xmx512m` 堆内存限制，主键游标分批 + 流式导出，优化后未触发 Full GC |
-
+```text
+DOVideo-AI
+├── client/          # Vue 3 工作台（支持 ?demo 免后端预览）
+├── server/          # Spring Boot 3.5.9 API 与 Video Agent
+├── extension/       # Chrome 侧栏扩展与回归测试
+├── docs/            # 设计文档、性能与可靠性审查记录、截图
+├── scripts/         # 本地启动脚本（dev-up.sh）
+├── rocketmq/        # Broker 配置
+├── docker-compose.yml
+└── .env.example     # 本地环境变量模板（切勿提交真实密钥）
+```
 
 ---
 
 ## 快速开始
 
+### 环境要求
+- JDK 21、Node.js 22.12+、Docker Compose v2
+- `ffmpeg` / `ffprobe`、`tesseract`（需包含 `chi_sim` 与 `eng` 语言包）
+
+### 启动步骤
+
 ```bash
-# 1. 初始化 MySQL 数据库、表结构与示例模型单价
-mysql -u root -p < schema.sql
+# 1. 复制配置模板并替换密码与 API Key
+cp .env.example .env
 
-# 2. 通过环境变量配置数据库连接、Redis 与 RocketMQ（勿将真实密码提交进仓库）
-# DB_URL / DB_USERNAME / DB_PASSWORD / REDIS_HOST / REDIS_PASSWORD / ROCKETMQ_NAME_SERVER
+# 2. 启动 MySQL / Redis / MinIO / Qdrant / RocketMQ（可选 QDRANT_ENABLED=false）
+./scripts/dev-up.sh
 
-# 3. 启动服务（默认端口 8090）
-mvn spring-boot:run
+# 3. 启动后端（默认 http://localhost:9090，健康检查 /health）
+set -a && source .env && set +a
+cd server && ./mvnw spring-boot:run
+
+# 4. 启动前端（默认 http://localhost:5173，免后端预览加 ?demo）
+cd ../client && npm ci && npm run dev
 ```
 
----
-
-## 与 Quick Video 的关系
-
-`Quick Video` 聚焦长视频多模态理解与 Agent 工作流，`Quick Token` 负责模型调用侧的**额度管控、限流防刷与成本核算**。两者解耦后，计费系统可以独立演进，也能平滑复用到其他接入大模型 API 的应用。
+Windows PowerShell 下请按 `.env` 中的变量手动注入环境变量后分别在 `server/` 和 `client/` 启动。
 
 ---
 
 ## 已知局限与下一步演进
 
-1. **周期性离线对账**：异步记账依靠幂等键和事务保证单条准确，但工程闭环还需要定时对账任务，核验 `SUM(token_bill.cost)` 与 `token_account` 累计扣减额度是否一致。
-2. **热点账户并发优化**：极高并发下同一 API Key 集中扣费会使乐观锁冲突加剧，下一步可评估 Redis 预扣减 + 定时/异步批量落库。
-3. **百万行级导出异步化**：当前流式导出适合十万级场景；更大数据量应转为异步导出任务 + 对象存储下载。
-4. **单表膨胀与冷热归档**：账单表持续增长至千万级后，可结合按月分区或冷热归档策略控制在线表与索引体积，并补齐完整压测报告与 `EXPLAIN` 实测截图。
+以下问题在当前实现中仍然存在，也是后续计划优先推进的方向：
+
+1. **混合检索精细化调参**：支持远程 `/v1/rerank` 与本地精排双通道，后续可按业务视频类型细分不同通道的候选数量与 RRF 平滑常数 `k`。
+2. **多轮前缀缓存策略扩展**：当前已落地静态前缀前置与 `SHA-256` 前缀复用追踪，后续可将前缀缓存结构推广至 Planner/Executor 阶段与长对话窗口裁剪。
+3. **跨存储恰好一次语义**：目前 MySQL、Redis、MinIO 与 RocketMQ 之间依赖事务 + 锁 + 幂等键 + 失败重试达到最终可用，并未宣称跨存储全局恰好一次；删除任务与在途消费之间的极端竞态仍需进一步收敛。
+4. **独立 MCP Server 传输层**：当前 `McpToolRegistry` / `VideoMcpToolServer` 提供进程内 MCP `tools/list`、`tools/call` 协议适配，后续可扩展 stdio / HTTP SSE 传输层供外部 MCP 客户端直接接入。

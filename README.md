@@ -74,7 +74,7 @@ QuickToken/
 
 ### 1. RocketMQ 异步记账：幂等、事务原子性与并发扣减
 
-对应代码：[`BillingService.java`](src/main/java/com/jaeyann/quicktoken/service/BillingService.java)、[`BillingConsumer.java`](src/main/java/com/jaeyann/quicktoken/mq/BillingConsumer.java)、[`Mappers.java`](src/main/java/com/jaeyann/quicktoken/mapper/Mappers.java)
+对应代码：[BillingService.java](BillingService.java)、[BillingConsumer.java](BillingConsumer.java)、[Mappers.java](Mappers.java)
 
 - **为什么要异步记账，而不是同步扣费？**
   AI 推理接口本身耗时较长且波动大。如果把流水落库和账户扣款强绑定在业务主链路里，一旦数据库出现短时抖动或同一账户行锁排队，就会直接放大调用延迟甚至拖垮上游应用。通过 RocketMQ 把记账解耦到消费端，既让主链路更轻，也能在流量突发时削峰。
@@ -94,7 +94,7 @@ QuickToken/
 
 ### 2. 百万级账单多条件筛选与深分页优化（`800ms → 60ms`）
 
-对应代码：[`schema.sql`](src/main/resources/schema.sql)、[`Mappers.java`](src/main/java/com/jaeyann/quicktoken/mapper/Mappers.java)、[`BillQueryExportService.java`](src/main/java/com/jaeyann/quicktoken/service/BillQueryExportService.java)、[`explain-compare.sql`](benchmark/explain-compare.sql)
+对应代码：[schema.sql](schema.sql)、[Mappers.java](Mappers.java)、[BillQueryExportService.java](BillQueryExportService.java)、[explain-compare.sql](explain-compare.sql)
 
 - **问题根因：**
   账单流水表造数至百万级后，带多条件筛选（`user_id`、`model`、时间范围）且偏移量达到 `50 万` 的分页查询耗时上升至约 `800ms`。通过 `EXPLAIN` 定位，瓶颈在于两处：
@@ -116,7 +116,7 @@ QuickToken/
 
 ### 3. 高频校验与计费规则查询：`Cache-Aside + 延迟双删` & `Redis ZSET + Lua` 限流
 
-对应代码：[`RuleCacheService.java`](src/main/java/com/jaeyann/quicktoken/service/RuleCacheService.java)、[`RateLimitService.java`](src/main/java/com/jaeyann/quicktoken/service/RateLimitService.java)
+对应代码：[RuleCacheService.java](RuleCacheService.java)、[RateLimitService.java](RateLimitService.java)
 
 #### （1）Cache-Aside + 延迟双删：划清一致性边界
 - 每次 API 调用前都要校验 API Key 状态并查询模型单价，全量直打 MySQL 浪费连接池且延迟高，因此引入 Cache-Aside 缓存热点规则与账户信息。
@@ -140,7 +140,7 @@ QuickToken/
 
 ### 4. 全量账单导出 OOM 排查与流式改造（`480MB → 130MB`，未触发 Full GC）
 
-对应代码：[`BillQueryExportService.java`](src/main/java/com/jaeyann/quicktoken/service/BillQueryExportService.java)、[`TokenController.java`](src/main/java/com/jaeyann/quicktoken/web/TokenController.java)
+对应代码：[BillQueryExportService.java](BillQueryExportService.java)、[TokenController.java](TokenController.java)
 
 - **排查链路（而不是靠猜）：**
   1. 在 `-Xmx512m` 堆内存限制下模拟导出 `10 万` 条账单，复现内存快速逼近上限、GC 频繁乃至 OOM；
@@ -170,7 +170,7 @@ QuickToken/
 
 | 优化场景 | 优化前 | 优化后 | 测试条件与说明 |
 | :--- | :---: | :---: | :--- |
-| 百万级账单多条件深分页（偏移量 `50 万`） | `~800ms` | `~60ms` | 联合覆盖索引 `idx_bill_query` + 延迟关联，对比 SQL 见 [`benchmark/explain-compare.sql`](benchmark/explain-compare.sql) |
+| 百万级账单多条件深分页（偏移量 `50 万`） | `~800ms` | `~60ms` | 联合覆盖索引 `idx_bill_query` + 延迟关联，对比 SQL 见 [explain-compare.sql](explain-compare.sql) |
 | `10 万` 条账单全量导出堆内存峰值 | `~480MB` | `~130MB` | `-Xmx512m` 堆内存限制，主键游标分批 + 流式导出，优化后未触发 Full GC |
 
 
@@ -180,7 +180,7 @@ QuickToken/
 
 ```bash
 # 1. 初始化 MySQL 数据库、表结构与示例模型单价
-mysql -u root -p < src/main/resources/schema.sql
+mysql -u root -p < schema.sql
 
 # 2. 通过环境变量配置数据库连接、Redis 与 RocketMQ（勿将真实密码提交进仓库）
 # DB_URL / DB_USERNAME / DB_PASSWORD / REDIS_HOST / REDIS_PASSWORD / ROCKETMQ_NAME_SERVER

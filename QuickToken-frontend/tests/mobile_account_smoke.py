@@ -1,4 +1,4 @@
-"""手机 App 布局与交互验收；需先启动前端，API 使用测试替身。"""
+"""手机 App 布局与交互验收；需先启动前端，API 使用测试替身啦啦啦。"""
 import importlib.util,json
 from pathlib import Path
 from urllib.parse import urlparse

@@ -15,7 +15,7 @@
 
 ---
 <p align="center">
-  <img src="./docs/quicktoken-dashboard.png" alt="Quick Token 控制台界面示意图" width="100%">
+  <img src="./quicktoken-dashboard.png" alt="Quick Token 控制台界面示意图" width="100%">
 </p>
 <p align="center"><sub>控制台界面示意图（展示为模拟演示数据）</sub></p>
 

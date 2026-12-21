@@ -14,10 +14,11 @@
 为了解决这些问题，我分别落地了异步记账幂等与乐观锁、覆盖索引与延迟关联、Cache-Aside + 延迟双删、Redis ZSET + Lua 滑动窗口限流，以及分批查询流式导出方案。
 
 ---
+<p align="center"><sub>控制台界面示意图（展示为模拟演示数据）</sub></p>
 <p align="center">
   <img src="./quicktoken-dashboard.png" alt="Quick Token 控制台界面示意图" width="100%">
 </p>
-<p align="center"><sub>控制台界面示意图（展示为模拟演示数据）</sub></p>
+
 
 
 ## 系统流程
